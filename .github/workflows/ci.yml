@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  quality:
+    name: Lint and type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check --output-format=github .
+
+      - name: Ruff format
+        run: ruff format --check .
+
+      - name: Mypy
+        run: mypy
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: edith
+          POSTGRES_PASSWORD: edith
+          POSTGRES_DB: edith
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U edith -d edith"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      EDITH_DATABASE_URL: postgresql+asyncpg://edith:edith@localhost:5432/edith
+      EDITH_REDIS_URL: redis://localhost:6379/0
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Apply migrations
+        run: alembic upgrade head
+
+      - name: Unit tests
+        run: pytest -m "not integration" --cov --cov-report=term-missing
+
+      - name: Integration tests
+        run: pytest -m integration
+
+  docker:
+    name: Build and smoke test the image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the API image
+        run: docker build -f infrastructure/docker/Dockerfile.api -t edith-api:ci .
+
+      - name: Start the stack
+        run: docker compose up --build -d postgres redis api
+
+      - name: Wait for readiness
+        # The API reports itself un-ready until both dependencies answer, so polling this
+        # endpoint is the honest way to know the stack is actually usable.
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://localhost:8000/health/ready; then
+              echo "ready after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "API never became ready"
+          docker compose logs api
+          exit 1
+
+      - name: Apply migrations
+        run: docker compose run --rm migrate
+
+      - name: Check metadata endpoint
+        run: curl --fail --silent http://localhost:8000/api/v1/meta
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

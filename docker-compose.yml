@@ -1,0 +1,93 @@
+# EDITH local development stack.
+#
+# Phase 1 runs PostgreSQL, Redis and the API. RabbitMQ, Milvus, Neo4j and the workers
+# arrive with the phases that need them; adding them now would mean six containers nothing
+# talks to.
+#
+#   docker compose up --build -d      start the stack
+#   docker compose run --rm migrate   apply migrations
+#   docker compose logs -f api        follow the API
+#   docker compose down -v            stop and discard the database volume
+
+name: edith
+
+x-api-environment: &api-environment
+  EDITH_APP_ENV: ${EDITH_APP_ENV:-development}
+  EDITH_DEBUG: ${EDITH_DEBUG:-true}
+  EDITH_LOG_LEVEL: ${EDITH_LOG_LEVEL:-INFO}
+  EDITH_LOG_FORMAT: ${EDITH_LOG_FORMAT:-auto}
+  EDITH_SECRET_KEY: ${EDITH_SECRET_KEY:-dev-insecure-change-me}
+  # Service names, not localhost: these resolve on the compose network.
+  EDITH_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-edith}:${POSTGRES_PASSWORD:-edith}@postgres:5432/${POSTGRES_DB:-edith}
+  EDITH_REDIS_URL: redis://redis:6379/0
+  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-edith-api}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-edith}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-edith}
+      POSTGRES_DB: ${POSTGRES_DB:-edith}
+      # Initialize with data checksums so silent corruption surfaces as an error.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # -d and -U are required: without them pg_isready reports the server up while it is
+      # still running the init scripts and refusing the application's database.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-edith} -d ${POSTGRES_DB:-edith}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "no"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # Migrations are a deliberate step, not something the API does on startup: several
+  # replicas starting at once would race each other through the same revision.
+  migrate:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.api
+    environment: *api-environment
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles: ["migrate"]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.api
+    restart: unless-stopped
+    environment: *api-environment
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:

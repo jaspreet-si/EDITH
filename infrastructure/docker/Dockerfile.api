@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1.7
+#
+# EDITH API image.
+#
+# Two stages: dependencies are installed once into a virtualenv and copied into a slim
+# runtime. Application code changes then rebuild only the final layer instead of
+# reinstalling the dependency tree on every edit.
+
+# --------------------------------------------------------------------------- builder ---
+FROM python:3.13-slim-bookworm AS builder
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /build
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Only the metadata needed to resolve dependencies. Copying the source here would
+# invalidate this layer on every code change.
+COPY pyproject.toml README.md ./
+COPY src/edith/__init__.py ./src/edith/__init__.py
+
+RUN pip install --upgrade pip && pip install .
+
+# --------------------------------------------------------------------------- runtime ---
+FROM python:3.13-slim-bookworm AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PATH="/opt/venv/bin:$PATH"
+
+# curl is used by the container healthcheck. No build toolchain is installed in the
+# runtime image: a compiler in a production container is an unnecessary capability.
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# The application never needs root. It writes no files outside the container's tmpfs and
+# opens only an outbound database and cache connection.
+RUN groupadd --system --gid 1001 edith \
+    && useradd --system --uid 1001 --gid edith --create-home edith
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=edith:edith pyproject.toml alembic.ini README.md ./
+COPY --chown=edith:edith src ./src
+COPY --chown=edith:edith apps ./apps
+COPY --chown=edith:edith migrations ./migrations
+
+USER edith
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl --fail --silent http://127.0.0.1:8000/health/live || exit 1
+
+# The factory form keeps application construction out of import time, so nothing opens a
+# connection pool merely because a module was imported.
+CMD ["uvicorn", "apps.api.app.main:create_app", "--factory", \
+     "--host", "0.0.0.0", "--port", "8000"]
